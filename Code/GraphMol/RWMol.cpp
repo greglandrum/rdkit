@@ -21,6 +21,7 @@
 #include "BondIterators.h"
 #include "RingInfo.h"
 #include "SubstanceGroup.h"
+#include "JointRing.h"
 
 #include <algorithm>
 
@@ -146,6 +147,20 @@ RWMol &RWMol::operator=(const RWMol &other) {
 void RWMol::insertMol(const ROMol &other) {
   auto origNumAtoms = getNumAtoms();
   auto origNumBonds = getNumBonds();
+  unsigned int maxJRQueryIdx = 0;
+  std::ranges::for_each(this->atoms(), [&maxJRQueryIdx](const Atom *a) {
+    JointRingIds element;
+    if (a->getPropIfPresent(common_properties::_CXJointRingIDs, element)) {
+      if (!element.excluded.empty()) {
+        maxJRQueryIdx = std::max(maxJRQueryIdx,
+                                 *std::ranges::max_element(element.excluded));
+      }
+      if (!element.joint.empty()) {
+        maxJRQueryIdx =
+            std::max(maxJRQueryIdx, *std::ranges::max_element(element.joint));
+      }
+    }
+  });
   for (const auto oatom : other.atoms()) {
     Atom *newAt = oatom->copy();
     const bool updateLabel = false;
@@ -167,6 +182,21 @@ void RWMol::insertMol(const ROMol &other) {
         oatom->getPropIfPresent(common_properties::_ringStereoOtherAtom, val)) {
       newAt->setProp(common_properties::_ringStereoOtherAtom,
                      val + origNumAtoms, true);
+    }
+    // joint ring queries
+    JointRingIds element;
+    if (oatom->getPropIfPresent(common_properties::_CXJointRingIDs, element)) {
+      if (!element.excluded.empty()) {
+        std::ranges::for_each(element.excluded, [&maxJRQueryIdx](auto &val) {
+          val += maxJRQueryIdx + 1;
+        });
+      }
+      if (!element.joint.empty()) {
+        std::ranges::for_each(element.joint, [&maxJRQueryIdx](auto &val) {
+          val += maxJRQueryIdx + 1;
+        });
+      }
+      newAt->setProp(common_properties::_CXJointRingIDs, element);
     }
   }
 
