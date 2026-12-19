@@ -107,9 +107,6 @@ RWMol *mol_from_input(const std::string &input,
              input.find("rdkitjson") != std::string::npos) {
     haveRDKitJson = true;
   }
-  printf(
-      "!!! haveMolBlock: %d, haveRDKitJson: %d, haveMrv: %d, haveCDXML: %d\n",
-      haveMolBlock, haveRDKitJson, haveMrv, haveCDXML);
   auto haveSmiles = (!haveMolBlock && !haveRDKitJson);
   bool sanitize = true;
   bool kekulize = true;
