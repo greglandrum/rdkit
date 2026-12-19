@@ -43,7 +43,8 @@ if(RDK_BUILD_MINIMAL_LIB)
     add_executable(RDKit_minimal jswrapper.cpp minilib.cpp JSONParsers.cpp)
     target_link_libraries(RDKit_minimal ${MINIMAL_LIB_LIBRARIES})
 
-    set_target_properties(RDKit_minimal PROPERTIES LINK_FLAGS "--bind")
+    # emscripten's default stack is 64kb which is ridiculously small
+    set_target_properties(RDKit_minimal PROPERTIES LINK_FLAGS "--bind -sSTACK_SIZE=1MB")
 endif(RDK_BUILD_MINIMAL_LIB)
 
 if(RDK_BUILD_CFFI_LIB)
