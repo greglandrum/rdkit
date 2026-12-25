@@ -1,0 +1,562 @@
+//
+//  Copyright (C) 2026 Greg Landrum and other RDKit contributors
+//
+//   @@ All Rights Reserved @@
+//  This file is part of the RDKit.
+//  The contents are covered by the terms of the BSD license
+//  which is included in the file license.txt, found at the root
+//  of the RDKit source tree.
+//
+#include <catch2/catch_all.hpp>
+
+#include <DataStructs/BitOps.h>
+#include <GraphMol/ArrowSubstructLibrary/ArrowSubstructLibrary.h>
+#include <GraphMol/FileParsers/MolSupplier.h>
+#include <GraphMol/MolBundle.h>
+#include <GraphMol/RDKitBase.h>
+#include <GraphMol/SmilesParse/SmilesParse.h>
+#include <GraphMol/SmilesParse/SmilesWrite.h>
+#include <GraphMol/TautomerQuery/TautomerQuery.h>
+#include <RDGeneral/BadFileException.h>
+
+#include <arrow/array.h>
+#include <arrow/builder.h>
+#include <arrow/io/file.h>
+#include <arrow/table.h>
+#include <arrow/type.h>
+#include <arrow/util/key_value_metadata.h>
+#include <parquet/arrow/reader.h>
+#include <parquet/file_reader.h>
+#include <parquet/metadata.h>
+
+#include <filesystem>
+#include <fstream>
+
+using namespace RDKit;
+using Options = ArrowSubstructLibraryOptions;
+using MolFormat = Options::MolFormat;
+using FingerprintType = Options::FingerprintType;
+using FileFormat = ArrowSubstructLibrary::FileFormat;
+
+namespace {
+const std::vector<std::unique_ptr<ROMol>> &getMols() {
+  static const auto mols = []() {
+    std::vector<std::unique_ptr<ROMol>> res;
+    const std::string fname =
+        std::string(getenv("RDBASE")) + "/Data/NCI/first_200.props.sdf";
+    SDMolSupplier suppl(fname);
+    while (!suppl.atEnd()) {
+      std::unique_ptr<ROMol> mol(suppl.next());
+      if (mol) {
+        res.push_back(std::move(mol));
+      }
+    }
+    return res;
+  }();
+  return mols;
+}
+
+const std::vector<std::string> querySmarts = {
+    "CCCCOC", "c1ccccc1", "[#6]-[#7]", "[r5]", "C(=O)[OH]", "[Cl,Br]", "[U]"};
+
+std::string tempFilename(const std::string &name) {
+  return (std::filesystem::temp_directory_path() / name).string();
+}
+
+template <typename Builder, typename T>
+std::shared_ptr<arrow::Array> makeArray(const std::vector<T> &vals) {
+  Builder builder;
+  REQUIRE(builder.AppendValues(vals).ok());
+  return builder.Finish().ValueOrDie();
+}
+}  // namespace
+
+TEST_CASE("results agree with SubstructLibrary") {
+  const auto molFormat = GENERATE(MolFormat::Pickle, MolFormat::TrustedSmiles);
+  const auto fpType = GENERATE(FingerprintType::None, FingerprintType::Pattern,
+                               FingerprintType::TautomerPattern);
+  // small batches so that we have some complete ones as well as rows which are
+  // in the write buffer; numBits which are not a multiple of 8 or 64
+  const auto batchSize = GENERATE(1u, 32u, 65536u);
+  const auto numBits = GENERATE(2048u, 1003u);
+
+  Options options;
+  options.molFormat = molFormat;
+  options.fingerprintType = fpType;
+  options.batchSize = batchSize;
+  options.numBits = numBits;
+  ArrowSubstructLibrary lib(options);
+
+  boost::shared_ptr<MolHolderBase> molHolder;
+  if (molFormat == MolFormat::Pickle) {
+    molHolder.reset(new CachedMolHolder);
+  } else {
+    molHolder.reset(new CachedTrustedSmilesMolHolder);
+  }
+  boost::shared_ptr<FPHolderBase> fpHolder;
+  if (fpType == FingerprintType::Pattern) {
+    fpHolder.reset(new PatternHolder(numBits));
+  } else if (fpType == FingerprintType::TautomerPattern) {
+    fpHolder.reset(new TautomerPatternHolder(numBits));
+  }
+  SubstructLibrary reference(molHolder, fpHolder);
+
+  for (const auto &mol : getMols()) {
+    CHECK(lib.addMol(*mol) == reference.addMol(*mol));
+  }
+  REQUIRE(lib.size() == getMols().size());
+
+  for (auto i = 0u; i < lib.size(); ++i) {
+    CHECK(MolToSmiles(*lib.getMol(i)) == MolToSmiles(*reference.getMol(i)));
+    if (fpHolder) {
+      CHECK(*lib.getFingerprint(i) == fpHolder->getFingerprint(i));
+    }
+  }
+  if (!fpHolder) {
+    CHECK_THROWS_AS(lib.getFingerprint(0), ValueErrorException);
+  }
+
+  const SubstructMatchParameters params;
+  unsigned int totalMatches = 0;
+  for (const auto &smarts : querySmarts) {
+    CAPTURE(smarts);
+    std::unique_ptr<ROMol> query(SmartsToMol(smarts));
+    REQUIRE(query);
+    for (const auto numThreads : {1, 4}) {
+      const auto expected = reference.getMatches(*query, params, numThreads);
+      totalMatches += expected.size();
+      CHECK(lib.getMatches(*query, params, numThreads) == expected);
+      CHECK(lib.countMatches(*query, params, numThreads) == expected.size());
+      CHECK(lib.hasMatch(*query, params, numThreads) == !expected.empty());
+      CHECK(lib.getMatches(*query, 20, 120, params, numThreads) ==
+            reference.getMatches(*query, 20, 120, params, numThreads));
+      CHECK(lib.getMatches(*query, params, numThreads, 5) ==
+            reference.getMatches(*query, params, numThreads, 5));
+    }
+  }
+  CHECK(totalMatches > 0);
+
+  // the other query types
+  MolBundle bundle;
+  bundle.addMol(boost::shared_ptr<ROMol>(SmartsToMol("CCCCOC")));
+  bundle.addMol(boost::shared_ptr<ROMol>(SmartsToMol("[Cl,Br]")));
+  const auto bundleMatches = reference.getMatches(bundle, params, 1);
+  CHECK(!bundleMatches.empty());
+  CHECK(lib.getMatches(bundle, params, 1) == bundleMatches);
+
+  std::unique_ptr<RWMol> tautMol(SmilesToMol("Cc1ccccc1O"));
+  REQUIRE(tautMol);
+  std::unique_ptr<TautomerQuery> tautQuery(TautomerQuery::fromMol(*tautMol));
+  const auto tautMatches = reference.getMatches(*tautQuery, params, 1);
+  CHECK(!tautMatches.empty());
+  CHECK(lib.getMatches(*tautQuery, params, 1) == tautMatches);
+  const ExtendedQueryMol xqm(std::make_unique<TautomerQuery>(*tautQuery));
+  CHECK(lib.getMatches(xqm, params, 1) == tautMatches);
+}
+
+TEST_CASE("fingerprints are used and stored as binary text") {
+  Options options;
+  options.batchSize = 2;
+  ArrowSubstructLibrary lib(options);
+  auto m1 = "c1ccccc1O"_smiles;
+  auto m2 = "CCO"_smiles;
+  auto m3 = "c1ccccc1N"_smiles;
+  lib.addMol(*m1);
+  lib.addMol(*m2);
+  lib.addMol(*m3);
+  auto table = lib.getTable();
+  REQUIRE(table->num_columns() == 2);
+
+  const PatternHolder holder;
+  for (auto i = 0u; i < lib.size(); ++i) {
+    std::unique_ptr<ExplicitBitVect> fp(holder.makeFingerprint(*lib.getMol(i)));
+    auto scalar = table->column(1)->GetScalar(i).ValueOrDie();
+    CHECK(std::static_pointer_cast<arrow::BaseBinaryScalar>(scalar)
+              ->value->ToString() == BitVectToBinaryText(*fp));
+  }
+
+  // replace the fingerprints with ones which can't match anything. If the
+  // fingerprints are being used we will no longer get results
+  auto fpType = table->schema()->field(1)->type();
+  arrow::FixedSizeBinaryBuilder builder(fpType);
+  const std::string empty(256, '\0');
+  for (auto i = 0u; i < 3; ++i) {
+    REQUIRE(builder.Append(empty).ok());
+  }
+  auto zeros =
+      std::make_shared<arrow::ChunkedArray>(builder.Finish().ValueOrDie());
+  // note that this also gives us columns which are chunked differently
+  auto ntable =
+      table->SetColumn(1, table->schema()->field(1), zeros).ValueOrDie();
+  ArrowSubstructLibrary nlib(ntable);
+  auto query = "c1ccccc1"_smarts;
+  CHECK(lib.getMatches(*query) == std::vector<unsigned int>{0, 2});
+  CHECK(nlib.size() == 3);
+  CHECK(nlib.getMatches(*query).empty());
+}
+
+TEST_CASE("schema") {
+  Options options;
+  options.keyColumns = {"_Name", "id"};
+  SECTION("pickles") {
+    ArrowSubstructLibrary lib(options);
+    const auto schema = lib.getSchema();
+    CHECK(schema->field_names() ==
+          std::vector<std::string>{"mol", "pattern_fp", "_Name", "id"});
+    CHECK(schema->field(0)->type()->Equals(arrow::binary()));
+    CHECK(schema->field(1)->type()->Equals(arrow::fixed_size_binary(256)));
+    CHECK(schema->field(2)->type()->Equals(arrow::utf8()));
+    CHECK(schema->field(3)->type()->Equals(arrow::utf8()));
+    // an empty library still produces a usable table
+    auto table = lib.getTable();
+    CHECK(table->num_rows() == 0);
+    CHECK(table->schema()->Equals(*schema, true));
+    CHECK(ArrowSubstructLibrary(table).size() == 0);
+  }
+  SECTION("trusted smiles, no fingerprints") {
+    options.molFormat = MolFormat::TrustedSmiles;
+    options.fingerprintType = FingerprintType::None;
+    options.molColumn = "smiles";
+    ArrowSubstructLibrary lib(options);
+    const auto schema = lib.getSchema();
+    CHECK(schema->field_names() ==
+          std::vector<std::string>{"smiles", "_Name", "id"});
+    CHECK(schema->field(0)->type()->Equals(arrow::utf8()));
+    auto mol = "OCC"_smiles;
+    lib.addMol(*mol);
+    CHECK(lib.getMolData(0) == "CCO");
+  }
+  SECTION("bad options") {
+    options.keyColumns = {"id", "id"};
+    CHECK_THROWS_AS(ArrowSubstructLibrary(options), ValueErrorException);
+    options.keyColumns = {"mol"};
+    CHECK_THROWS_AS(ArrowSubstructLibrary(options), ValueErrorException);
+    options.keyColumns = {""};
+    CHECK_THROWS_AS(ArrowSubstructLibrary(options), ValueErrorException);
+    options.keyColumns = {};
+    options.numBits = 0;
+    CHECK_THROWS_AS(ArrowSubstructLibrary(options), ValueErrorException);
+    options.numBits = 2048;
+    options.batchSize = 0;
+    CHECK_THROWS_AS(ArrowSubstructLibrary(options), ValueErrorException);
+  }
+}
+
+TEST_CASE("keys") {
+  Options options;
+  options.keyColumns = {"_Name", "id"};
+  options.batchSize = 2;  // the third molecule ends up in the write buffer
+  ArrowSubstructLibrary lib(options);
+  auto m1 = "CCO"_smiles;
+  m1->setProp("_Name", "mol1");
+  m1->setProp("id", 17);  // values are converted to strings
+  auto m2 = "CCN"_smiles;
+  m2->setProp("_Name", "");  // empty is not the same as null
+  auto m3 = "CCOC"_smiles;
+  m3->setProp("id", "third");
+  lib.addMol(*m1);
+  lib.addMol(*m2);
+  lib.addMol(*m3);
+
+  auto validate = [](const ArrowSubstructLibrary &tlib) {
+    using Keys = std::vector<std::optional<std::string>>;
+    CHECK(tlib.getKeys({0, 1, 2}) == Keys{"mol1", "", std::nullopt});
+    CHECK(tlib.getKeys({2, 0, 1}, "id") == Keys{"third", "17", std::nullopt});
+    CHECK(tlib.getKey(0) == "mol1");
+    CHECK(tlib.getKey(0, "id") == "17");
+    auto query = "CO"_smarts;
+    CHECK(tlib.getKeys(tlib.getMatches(*query), "id") == Keys{"17", "third"});
+    CHECK_THROWS_AS(tlib.getKey(0, "bogus"), KeyErrorException);
+    CHECK_THROWS_AS(tlib.getKey(3), IndexErrorException);
+  };
+  validate(lib);
+  validate(ArrowSubstructLibrary(lib.getTable()));
+
+  // no key columns
+  ArrowSubstructLibrary nokeys;
+  nokeys.addMol(*m1);
+  CHECK_THROWS_AS(nokeys.getKey(0), KeyErrorException);
+}
+
+TEST_CASE("round tripping") {
+  Options options;
+  options.molFormat = GENERATE(MolFormat::Pickle, MolFormat::TrustedSmiles);
+  options.fingerprintType =
+      GENERATE(FingerprintType::None, FingerprintType::Pattern,
+               FingerprintType::TautomerPattern);
+  options.numBits = 1003;
+  options.keyColumns = {"_Name", "missing"};
+  options.batchSize = 64;
+  ArrowSubstructLibrary lib(options);
+  for (const auto &mol : getMols()) {
+    lib.addMol(*mol);
+  }
+  auto query = "[#6]-[#7]"_smarts;
+  const auto expected = lib.getMatches(*query);
+  REQUIRE(!expected.empty());
+
+  auto validate = [&](ArrowSubstructLibrary &tlib) {
+    CHECK(tlib.size() == lib.size());
+    CHECK(tlib.getOptions().molFormat == options.molFormat);
+    CHECK(tlib.getOptions().fingerprintType == options.fingerprintType);
+    if (options.fingerprintType != FingerprintType::None) {
+      CHECK(tlib.getOptions().numBits == options.numBits);
+    }
+    CHECK(tlib.getOptions().keyColumns == options.keyColumns);
+    CHECK(tlib.getTable()->Equals(*lib.getTable(), true));
+    CHECK(tlib.getMatches(*query) == expected);
+    CHECK(tlib.getKeys(expected) == lib.getKeys(expected));
+
+    // we can still add molecules
+    auto mol = "CCCN"_smiles;
+    mol->setProp("_Name", "extra");
+    CHECK(tlib.addMol(*mol) == lib.size());
+    CHECK(tlib.size() == lib.size() + 1);
+    CHECK(tlib.getKey(lib.size()) == "extra");
+    auto extended = expected;
+    extended.push_back(lib.size());
+    CHECK(tlib.getMatches(*query) == extended);
+  };
+
+  SECTION("table") {
+    ArrowSubstructLibrary tlib(lib.getTable());
+    validate(tlib);
+  }
+  SECTION("serialize") {
+    // Parquet is the default
+    CHECK(lib.serialize().starts_with("PAR1"));
+    for (const auto format : {FileFormat::Parquet, FileFormat::ArrowIPC}) {
+      const auto data = lib.serialize(format);
+      CHECK(data.starts_with("PAR1") == (format == FileFormat::Parquet));
+      ArrowSubstructLibrary tlib(data);
+      validate(tlib);
+    }
+  }
+  SECTION("move") {
+    ArrowSubstructLibrary source(lib.getTable());
+    ArrowSubstructLibrary tlib(std::move(source));
+    validate(tlib);
+    ArrowSubstructLibrary other;
+    other = std::move(tlib);
+    CHECK(other.size() == lib.size() + 1);
+  }
+  SECTION("file") {
+    const auto fname = tempFilename("arrow_substruct_library_roundtrip.data");
+    const auto format = GENERATE(FileFormat::Parquet, FileFormat::ArrowIPC);
+    for (const auto memoryMap : {true, false}) {
+      lib.writeFile(fname, format);
+      auto tlib = ArrowSubstructLibrary::fromFile(fname, memoryMap);
+      validate(tlib);
+      // overwrite the file we're currently using
+      tlib.writeFile(fname, format);
+      CHECK(tlib.getMatches(*query).size() == expected.size() + 1);
+      auto tlib2 = ArrowSubstructLibrary::fromFile(fname, memoryMap);
+      CHECK(tlib2.getTable()->Equals(*tlib.getTable(), true));
+      CHECK(!std::filesystem::exists(fname + ".tmp"));
+    }
+    std::filesystem::remove(fname);
+  }
+}
+
+TEST_CASE("parquet") {
+  Options options;
+  options.keyColumns = {"_Name", "vendor.id"};
+  options.molColumn = "the.mol";
+  ArrowSubstructLibrary lib(options);
+  const auto fname = tempFilename("arrow_substruct_library_parquet.parquet");
+  SECTION("schema") {
+    auto mol = "CCO"_smiles;
+    mol->setProp("vendor.id", "id1");
+    lib.addMol(*mol);
+    lib.writeFile(fname);
+
+    // read the file without using our code
+    auto input = arrow::io::ReadableFile::Open(fname).ValueOrDie();
+    auto reader = parquet::arrow::OpenFile(input, arrow::default_memory_pool())
+                      .ValueOrDie();
+    auto table = reader->ReadTable().ValueOrDie();
+    CHECK(table->schema()->field_names() == lib.getSchema()->field_names());
+    for (auto i = 0; i < table->num_columns(); ++i) {
+      CHECK(table->field(i)->type()->Equals(lib.getSchema()->field(i)->type()));
+    }
+    CHECK(ArrowSubstructLibrary(table).getKey(0, "vendor.id") == "id1");
+
+    // "." in column names shouldn't cause the settings to be ignored
+    const auto metadata = reader->parquet_reader()->metadata();
+    const auto rowGroup = metadata->RowGroup(0);
+    for (auto i = 0; i < 2; ++i) {
+      CHECK(!rowGroup->ColumnChunk(i)->is_stats_set());
+      CHECK(!rowGroup->ColumnChunk(i)->has_dictionary_page());
+    }
+    CHECK(rowGroup->ColumnChunk(3)->is_stats_set());
+  }
+  SECTION("empty library") {
+    lib.writeFile(fname);
+    auto lib2 = ArrowSubstructLibrary::fromFile(fname);
+    CHECK(lib2.size() == 0);
+    CHECK(lib2.getSchema()->Equals(*lib.getSchema(), true));
+    CHECK(ArrowSubstructLibrary(lib.serialize()).size() == 0);
+  }
+  SECTION("damaged data") {
+    auto mol = "CCO"_smiles;
+    lib.addMol(*mol);
+    const auto data = lib.serialize();
+    CHECK_THROWS_AS(ArrowSubstructLibrary(data.substr(0, data.size() / 2)),
+                    ValueErrorException);
+    CHECK_THROWS_AS(ArrowSubstructLibrary(std::string("PAR1")),
+                    ValueErrorException);
+    for (const std::string &contents :
+         {std::string(), std::string("PA"), std::string("PAR1"),
+          std::string("something else"), data.substr(0, data.size() / 2)}) {
+      std::ofstream(fname, std::ios::binary) << contents;
+      CHECK_THROWS_AS(ArrowSubstructLibrary::fromFile(fname), BadFileException);
+    }
+  }
+  std::filesystem::remove(fname);
+}
+
+TEST_CASE("molecules can be modified") {
+  Options options;
+  options.molFormat = GENERATE(MolFormat::Pickle, MolFormat::TrustedSmiles);
+  ArrowSubstructLibrary lib(options);
+  auto mol = "CCO"_smiles;
+  lib.addMol(*mol);
+  std::shared_ptr<RWMol> res = lib.getMol(0);
+  res->removeAtom(2u);
+  CHECK(MolToSmiles(*res) == "CC");
+  // that doesn't change the library
+  CHECK(MolToSmiles(*lib.getMol(0)) == "CCO");
+}
+
+TEST_CASE("tables are snapshots") {
+  Options options;
+  options.batchSize = 2;
+  ArrowSubstructLibrary lib(options);
+  auto mol = "CCO"_smiles;
+  for (auto i = 0u; i < 5; ++i) {
+    lib.addMol(*mol);
+    auto table = lib.getTable();
+    CHECK(table->num_rows() == i + 1);
+    CHECK(table->ValidateFull().ok());
+    lib.addMol(*mol);
+    CHECK(table->num_rows() == i + 1);
+    lib = ArrowSubstructLibrary(table);
+  }
+}
+
+TEST_CASE("tables from other sources") {
+  const std::vector<std::string> smiles = {"CCO", "c1ccccc1", "CCN"};
+  const PatternHolder holder(512);
+  arrow::FixedSizeBinaryBuilder fpBuilder(arrow::fixed_size_binary(64));
+  for (const auto &smi : smiles) {
+    std::unique_ptr<RWMol> mol(SmilesToMol(smi));
+    std::unique_ptr<ExplicitBitVect> fp(holder.makeFingerprint(*mol));
+    REQUIRE(fpBuilder.Append(BitVectToBinaryText(*fp)).ok());
+  }
+  auto smilesArray = makeArray<arrow::StringBuilder>(smiles);
+  auto fpArray = fpBuilder.Finish().ValueOrDie();
+  auto idArray = makeArray<arrow::StringBuilder>(
+      std::vector<std::string>{"id1", "id2", "id3"});
+  auto numArray = makeArray<arrow::Int64Builder>(std::vector<int64_t>{1, 2, 3});
+  // n.b. not in the order that the library uses
+  auto table =
+      arrow::Table::Make(arrow::schema({arrow::field("num", arrow::int64()),
+                                        arrow::field("id", arrow::utf8()),
+                                        arrow::field("fps", fpArray->type()),
+                                        arrow::field("smi", arrow::utf8())}),
+                         {numArray, idArray, fpArray, smilesArray});
+
+  Options options;
+  options.molFormat = MolFormat::TrustedSmiles;
+  options.numBits = 512;
+  options.keyColumns = {"id"};
+  options.molColumn = "smi";
+  options.fingerprintColumn = "fps";
+  SECTION("basics") {
+    ArrowSubstructLibrary lib(table, options);
+    CHECK(lib.size() == 3);
+    auto query = "CC"_smarts;
+    const auto matches = lib.getMatches(*query);
+    CHECK(matches == std::vector<unsigned int>{0, 2});
+    CHECK(lib.getKeys(matches) ==
+          std::vector<std::optional<std::string>>{"id1", "id3"});
+    // the resulting table has metadata
+    CHECK(ArrowSubstructLibrary(lib.getTable()).getMatches(*query) == matches);
+  }
+  SECTION("sliced") {
+    ArrowSubstructLibrary lib(table->Slice(1), options);
+    CHECK(lib.size() == 2);
+    CHECK(lib.getKey(0) == "id2");
+    CHECK(lib.getMolData(1) == "CCN");
+    auto query = "CC"_smarts;
+    CHECK(lib.getMatches(*query) == std::vector<unsigned int>{1});
+  }
+  SECTION("errors") {
+    CHECK_THROWS_AS(
+        ArrowSubstructLibrary(std::shared_ptr<arrow::Table>(), options),
+        ValueErrorException);
+    // no metadata
+    CHECK_THROWS_AS(ArrowSubstructLibrary(table), ValueErrorException);
+    // missing column
+    auto bad = options;
+    bad.keyColumns = {"bogus"};
+    CHECK_THROWS_AS(ArrowSubstructLibrary(table, bad), ValueErrorException);
+    // wrong types
+    bad = options;
+    bad.keyColumns = {"num"};
+    CHECK_THROWS_AS(ArrowSubstructLibrary(table, bad), ValueErrorException);
+    bad = options;
+    bad.molFormat = MolFormat::Pickle;
+    CHECK_THROWS_AS(ArrowSubstructLibrary(table, bad), ValueErrorException);
+    bad = options;
+    bad.numBits = 2048;
+    CHECK_THROWS_AS(ArrowSubstructLibrary(table, bad), ValueErrorException);
+    // null molecules
+    arrow::StringBuilder builder;
+    REQUIRE(builder.AppendValues({"CCO", "CCN"}).ok());
+    REQUIRE(builder.AppendNull().ok());
+    auto withNull = table
+                        ->SetColumn(3, table->schema()->field(3),
+                                    std::make_shared<arrow::ChunkedArray>(
+                                        builder.Finish().ValueOrDie()))
+                        .ValueOrDie();
+    CHECK_THROWS_AS(ArrowSubstructLibrary(withNull, options),
+                    ValueErrorException);
+  }
+  SECTION("unsupported version") {
+    auto good = ArrowSubstructLibrary(table, options).getTable();
+    auto metadata = good->schema()->metadata()->Copy();
+    REQUIRE(metadata->Set("rdkit.substructlibrary.version", "2").ok());
+    CHECK_THROWS_AS(
+        ArrowSubstructLibrary(good->ReplaceSchemaMetadata(metadata)),
+        ValueErrorException);
+  }
+}
+
+TEST_CASE("other errors") {
+  ArrowSubstructLibrary lib;
+  auto mol = "CCO"_smiles;
+  lib.addMol(*mol);
+  CHECK_THROWS_AS(lib.getMol(1), IndexErrorException);
+  CHECK_THROWS_AS(lib.getFingerprint(1), IndexErrorException);
+  CHECK_THROWS_AS(ArrowSubstructLibrary(std::string("not arrow")),
+                  ValueErrorException);
+  CHECK_THROWS_AS(ArrowSubstructLibrary::fromFile("/does/not/exist.arrow"),
+                  BadFileException);
+  CHECK_THROWS_AS(lib.writeFile("/does/not/exist.arrow"), BadFileException);
+}
+
+TEST_CASE("search order") {
+  ArrowSubstructLibrary lib;
+  for (const auto smi : {"CCO", "CCN", "CCC", "CCCl"}) {
+    std::unique_ptr<RWMol> mol(SmilesToMol(smi));
+    lib.addMol(*mol);
+  }
+  auto query = "CC"_smarts;
+  lib.setSearchOrder({3, 1, 0, 2});
+  for (const auto numThreads : {1, 2}) {
+    CHECK(lib.getMatches(*query, SubstructMatchParameters(), numThreads) ==
+          std::vector<unsigned int>{3, 1, 0, 2});
+  }
+  CHECK_THROWS_AS(lib.setSearchOrder({4}), IndexErrorException);
+}
