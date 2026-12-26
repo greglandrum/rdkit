@@ -35,9 +35,12 @@
 #include <parquet/schema.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <filesystem>
 #include <limits>
+#include <mutex>
+#include <shared_mutex>
 #include <set>
 #include <string_view>
 #include <system_error>
@@ -239,17 +242,99 @@ const std::shared_ptr<arrow::Table> &checkTable(
 
 namespace detail {
 
-//! Holds the data.
+//! The contents of a library
 /*!
-   New rows are accumulated in a write buffer and converted to an (immutable)
-   RecordBatch once there are batchSize of them.
+   Most of the data are in (immutable) Arrow RecordBatches. Rows which haven't
+   been converted to a batch yet are in the write buffer.
+
+   Copying this is inexpensive since the data are shared. The rows which are
+   included in a copy are never modified afterwards: blocks in the write buffer
+   have a fixed size, new rows are only added after the existing ones, and
+   blocks are not reused. This means that a copy can be used without any locking
+   while new molecules are being added to the original.
 */
+struct ArrowSubstructContents {
+  struct Batch {
+    std::shared_ptr<arrow::RecordBatch> batch;
+    unsigned int start;  // index of the first row
+    // typed pointers to the columns of the batch.
+    // n.b. StringArray is derived from BinaryArray
+    const arrow::BinaryArray *mols;
+    const arrow::FixedSizeBinaryArray *fps;
+    std::vector<const arrow::StringArray *> keys;
+  };
+  struct Row {
+    std::string mol;
+    std::string fp;
+    std::vector<std::optional<std::string>> keys;
+  };
+  static constexpr unsigned int blockSize = 1024;
+  using Block = std::array<Row, blockSize>;
+
+  std::vector<std::shared_ptr<const Batch>> batches;
+  unsigned int numBatched = 0;                  // number of rows in the batches
+  std::vector<std::shared_ptr<Block>> pending;  // the write buffer
+  unsigned int size = 0;                        // total number of rows
+
+  const Row &pendingRow(unsigned int row) const {
+    return (*pending[row / blockSize])[row % blockSize];
+  }
+
+  // the views returned here are valid for as long as this object exists
+  std::string_view molData(unsigned int idx) const {
+    const auto [batch, row] = locate(idx);
+    return batch ? batch->mols->GetView(row)
+                 : std::string_view(pendingRow(row).mol);
+  }
+  std::string_view fpData(unsigned int idx) const {
+    const auto [batch, row] = locate(idx);
+    return batch ? batch->fps->GetView(row)
+                 : std::string_view(pendingRow(row).fp);
+  }
+  std::optional<std::string> key(unsigned int idx, size_t column) const {
+    const auto [batch, row] = locate(idx);
+    if (!batch) {
+      return pendingRow(row).keys[column];
+    }
+    const auto &keys = *batch->keys[column];
+    if (keys.IsNull(row)) {
+      return std::nullopt;
+    }
+    return keys.GetString(row);
+  }
+
+ private:
+  // returns the batch containing a row and the index of the row in that batch.
+  // The batch is null if the row is in the write buffer
+  std::pair<const Batch *, unsigned int> locate(unsigned int idx) const {
+    if (idx >= size) {
+      throw IndexErrorException(idx);
+    }
+    if (idx >= numBatched) {
+      return {nullptr, idx - numBatched};
+    }
+    const auto next = std::upper_bound(
+        batches.begin(), batches.end(), idx,
+        [](unsigned int val, const auto &batch) { return val < batch->start; });
+    const auto &batch = *std::prev(next);
+    return {batch.get(), idx - batch->start};
+  }
+};
+
+//! Manages the contents of a library, all of the functions are thread safe
 class ArrowSubstructStore {
  public:
+  using Contents = ArrowSubstructContents;
+
   explicit ArrowSubstructStore(const Options &options) : d_options(options) {
     validateOptions(d_options);
     d_schema = makeSchema(d_options);
-    d_pending.keys.resize(d_options.keyColumns.size());
+    if (d_options.fingerprintType == Options::FingerprintType::Pattern) {
+      d_fpGenerator = std::make_unique<PatternHolder>(d_options.numBits);
+    } else if (hasFingerprints(d_options)) {
+      d_fpGenerator =
+          std::make_unique<TautomerPatternHolder>(d_options.numBits);
+    }
   }
 
   ArrowSubstructStore(const arrow::Table &table, const Options &options)
@@ -282,6 +367,8 @@ class ArrowSubstructStore {
     // this takes care of columns which aren't all chunked the same way
     arrow::TableBatchReader reader(*selected);
     for (auto &batch : check(reader.ToRecordBatches())) {
+      checkSize(batch->num_rows());
+      d_contents.size += static_cast<unsigned int>(batch->num_rows());
       addBatch(std::move(batch));
     }
   }
@@ -289,37 +376,44 @@ class ArrowSubstructStore {
   const Options &options() const { return d_options; }
   const std::shared_ptr<arrow::Schema> &schema() const { return d_schema; }
   unsigned int size() const {
-    return d_numBatched + rdcast<unsigned int>(d_pending.mols.size());
+    const std::shared_lock lock(d_mutex);
+    return d_contents.size;
   }
 
-  //! the views returned here are valid until the library is modified
-  std::string_view molData(unsigned int idx) const {
-    const auto [batch, row] = locate(idx);
-    return batch ? batch->mols->GetView(row)
-                 : std::string_view(d_pending.mols[row]);
+  //! returns a copy of the current contents, see above for what this means
+  std::shared_ptr<const Contents> contents() const {
+    const std::shared_lock lock(d_mutex);
+    return std::make_shared<const Contents>(d_contents);
   }
-  std::string_view fpData(unsigned int idx) const {
-    const auto [batch, row] = locate(idx);
-    if (batch) {
-      return batch->fps->GetView(row);
-    }
-    const auto nBytes = numFpBytes(d_options);
-    return std::string_view(d_pending.fps).substr(row * nBytes, nBytes);
+
+  std::string molData(unsigned int idx) const {
+    const std::shared_lock lock(d_mutex);
+    return std::string(d_contents.molData(idx));
+  }
+  std::string fpData(unsigned int idx) const {
+    const std::shared_lock lock(d_mutex);
+    return std::string(d_contents.fpData(idx));
   }
   std::optional<std::string> key(unsigned int idx, size_t column) const {
-    const auto [batch, row] = locate(idx);
-    if (!batch) {
-      return d_pending.keys[column][row];
-    }
-    const auto &keys = *batch->keys[column];
-    if (keys.IsNull(row)) {
-      return std::nullopt;
-    }
-    return keys.GetString(row);
+    const std::shared_lock lock(d_mutex);
+    return d_contents.key(idx, column);
   }
 
-  std::unique_ptr<RWMol> mol(unsigned int idx) const {
-    const std::string data(molData(idx));
+  void setSearchOrder(const std::vector<unsigned int> &order) {
+    const std::unique_lock lock(d_mutex);
+    for (const auto idx : order) {
+      if (idx >= d_contents.size) {
+        throw IndexErrorException(idx);
+      }
+    }
+    d_searchOrder = order;
+  }
+  std::vector<unsigned int> searchOrder() const {
+    const std::shared_lock lock(d_mutex);
+    return d_searchOrder;
+  }
+
+  std::unique_ptr<RWMol> molFromData(const std::string &data) const {
     if (d_options.molFormat == Options::MolFormat::Pickle) {
       return std::make_unique<RWMol>(data);
     }
@@ -331,103 +425,72 @@ class ArrowSubstructStore {
     return res;
   }
 
-  unsigned int addMol(const ROMol &mol, const FPHolderBase *fpHolder) {
-    checkSize(1);
-    // do everything which could fail before starting to modify the data
-    std::string data;
+  unsigned int addMol(const ROMol &mol) {
+    // do all of the slow work before acquiring the lock
+    Contents::Row row;
     if (d_options.molFormat == Options::MolFormat::Pickle) {
-      MolPickler::pickleMol(mol, data);
+      MolPickler::pickleMol(mol, row.mol);
     } else {
-      data = MolToSmiles(mol);
+      row.mol = MolToSmiles(mol);
     }
-    std::string fpText;
-    if (fpHolder) {
-      std::unique_ptr<ExplicitBitVect> fp(fpHolder->makeFingerprint(mol));
-      fpText = BitVectToBinaryText(*fp);
+    if (d_fpGenerator) {
+      std::unique_ptr<ExplicitBitVect> fp(d_fpGenerator->makeFingerprint(mol));
+      row.fp = BitVectToBinaryText(*fp);
     }
-    std::vector<std::optional<std::string>> keys;
+    size_t numBytes = row.mol.size() + row.fp.size();
     for (const auto &column : d_options.keyColumns) {
       std::string value;
       if (mol.getPropIfPresent(column, value)) {
-        keys.emplace_back(std::move(value));
+        numBytes += value.size();
+        row.keys.emplace_back(std::move(value));
       } else {
-        keys.emplace_back(std::nullopt);
+        row.keys.emplace_back(std::nullopt);
       }
     }
-    size_t numBytes = data.size() + fpText.size();
-    for (const auto &key : keys) {
-      numBytes += key ? key->size() : 0;
-    }
-    if (!d_pending.mols.empty() &&
-        d_pending.numBytes + numBytes > maxBatchBytes) {
-      flush();
-    }
 
-    d_pending.numBytes += numBytes;
-    d_pending.mols.push_back(std::move(data));
-    d_pending.fps += fpText;
-    for (size_t i = 0; i < keys.size(); ++i) {
-      d_pending.keys[i].push_back(std::move(keys[i]));
-    }
-    if (d_pending.mols.size() >= d_options.batchSize) {
+    const std::unique_lock lock(d_mutex);
+    checkSize(1);
+    if (d_pendingBytes && d_pendingBytes + numBytes > maxBatchBytes) {
       flush();
     }
-    return size() - 1;
+    const auto pendingIdx = d_contents.size - d_contents.numBatched;
+    if (pendingIdx / Contents::blockSize == d_contents.pending.size()) {
+      d_contents.pending.push_back(std::make_shared<Contents::Block>());
+    }
+    (*d_contents.pending.back())[pendingIdx % Contents::blockSize] =
+        std::move(row);
+    d_pendingBytes += numBytes;
+    const auto idx = d_contents.size++;
+    if (pendingIdx + 1 >= d_options.batchSize) {
+      flush();
+    }
+    return idx;
   }
 
   std::shared_ptr<arrow::Table> table() const {
+    const auto current = contents();
     arrow::RecordBatchVector batches;
-    batches.reserve(d_batches.size() + 1);
-    for (const auto &batch : d_batches) {
-      batches.push_back(batch.batch);
+    batches.reserve(current->batches.size() + 1);
+    for (const auto &batch : current->batches) {
+      batches.push_back(batch->batch);
     }
-    if (!d_pending.mols.empty()) {
-      batches.push_back(pendingToBatch());
+    if (current->size > current->numBatched) {
+      batches.push_back(pendingToBatch(*current));
     }
     return check(arrow::Table::FromRecordBatches(d_schema, batches));
   }
 
  private:
-  struct Batch {
-    std::shared_ptr<arrow::RecordBatch> batch;
-    unsigned int start;  // index of the first row
-    // typed pointers to the columns of the batch.
-    // n.b. StringArray is derived from BinaryArray
-    const arrow::BinaryArray *mols;
-    const arrow::FixedSizeBinaryArray *fps;
-    std::vector<const arrow::StringArray *> keys;
-  };
-  struct Pending {
-    std::vector<std::string> mols;
-    std::string fps;
-    std::vector<std::vector<std::optional<std::string>>> keys;
-    size_t numBytes = 0;
-  };
   // Arrow uses 32bit offsets for binary and utf8 arrays, so the amount of data
   // in a single batch is limited to 2GB. Stay well below that.
   static constexpr size_t maxBatchBytes = size_t{1} << 30;
 
   void checkSize(int64_t numToAdd) const {
-    if (numToAdd > static_cast<int64_t>(
-                       std::numeric_limits<unsigned int>::max() - size())) {
+    if (numToAdd >
+        static_cast<int64_t>(std::numeric_limits<unsigned int>::max() -
+                             d_contents.size)) {
       throw ValueErrorException("too many rows for an ArrowSubstructLibrary");
     }
-  }
-
-  // returns the batch containing a row and the index of the row in that batch.
-  // The batch is null if the row is in the write buffer
-  std::pair<const Batch *, size_t> locate(unsigned int idx) const {
-    if (idx >= size()) {
-      throw IndexErrorException(idx);
-    }
-    if (idx >= d_numBatched) {
-      return {nullptr, idx - d_numBatched};
-    }
-    const auto next = std::upper_bound(
-        d_batches.begin(), d_batches.end(), idx,
-        [](unsigned int val, const Batch &batch) { return val < batch.start; });
-    const auto &batch = *std::prev(next);
-    return {&batch, idx - batch.start};
   }
 
   void addBatch(std::shared_ptr<arrow::RecordBatch> recordBatch) {
@@ -435,9 +498,8 @@ class ArrowSubstructStore {
     if (!numRows) {
       return;
     }
-    checkSize(numRows);
-    Batch batch;
-    batch.start = d_numBatched;
+    Contents::Batch batch;
+    batch.start = d_contents.numBatched;
     // the types have already been checked
     int column = 0;
     batch.mols = static_cast<const arrow::BinaryArray *>(
@@ -452,81 +514,91 @@ class ArrowSubstructStore {
           recordBatch->column(column++).get()));
     }
     batch.batch = std::move(recordBatch);
-    d_batches.push_back(std::move(batch));
-    d_numBatched += static_cast<unsigned int>(numRows);
+    d_contents.batches.push_back(
+        std::make_shared<const Contents::Batch>(std::move(batch)));
+    d_contents.numBatched += static_cast<unsigned int>(numRows);
   }
 
-  std::shared_ptr<arrow::RecordBatch> pendingToBatch() const {
-    const auto numRows = static_cast<int64_t>(d_pending.mols.size());
+  std::shared_ptr<arrow::RecordBatch> pendingToBatch(
+      const Contents &contents) const {
+    const auto numRows = contents.size - contents.numBatched;
     arrow::ArrayVector columns;
 
-    auto addColumn = [&columns](arrow::ArrayBuilder &builder) {
+    // append is called with the builder and each of the rows
+    auto addColumn = [&](auto &&builder, auto append) {
+      check(builder.Reserve(numRows));
+      for (auto i = 0u; i < numRows; ++i) {
+        check(append(builder, contents.pendingRow(i)));
+      }
       columns.push_back(check(builder.Finish()));
     };
-    auto addMols = [&](auto &&builder) {
-      check(builder.AppendValues(d_pending.mols));
-      addColumn(builder);
+    auto appendMol = [](auto &builder, const Contents::Row &row) {
+      return builder.Append(row.mol);
     };
     if (d_options.molFormat == Options::MolFormat::Pickle) {
-      addMols(arrow::BinaryBuilder());
+      addColumn(arrow::BinaryBuilder(), appendMol);
     } else {
-      addMols(arrow::StringBuilder());
+      addColumn(arrow::StringBuilder(), appendMol);
     }
     if (hasFingerprints(d_options)) {
-      arrow::FixedSizeBinaryBuilder builder(d_schema->field(1)->type());
-      check(builder.AppendValues(
-          reinterpret_cast<const uint8_t *>(d_pending.fps.data()), numRows));
-      addColumn(builder);
+      addColumn(arrow::FixedSizeBinaryBuilder(d_schema->field(1)->type()),
+                [](auto &builder, const Contents::Row &row) {
+                  return builder.Append(row.fp);
+                });
     }
-    for (const auto &keys : d_pending.keys) {
-      arrow::StringBuilder builder;
-      check(builder.Reserve(numRows));
-      for (const auto &key : keys) {
-        check(key ? builder.Append(*key) : builder.AppendNull());
-      }
-      addColumn(builder);
+    for (size_t which = 0; which < d_options.keyColumns.size(); ++which) {
+      addColumn(arrow::StringBuilder(),
+                [which](auto &builder, const Contents::Row &row) {
+                  const auto &key = row.keys[which];
+                  return key ? builder.Append(*key) : builder.AppendNull();
+                });
     }
     return arrow::RecordBatch::Make(d_schema, numRows, std::move(columns));
   }
 
   void flush() {
-    auto batch = pendingToBatch();
-    // so that addBatch() doesn't count these rows twice
-    Pending pending;
-    pending.keys.resize(d_options.keyColumns.size());
-    std::swap(d_pending, pending);
-    addBatch(std::move(batch));
+    addBatch(pendingToBatch(d_contents));
+    d_contents.pending.clear();
+    d_pendingBytes = 0;
   }
 
   Options d_options;
   std::shared_ptr<arrow::Schema> d_schema;
-  std::vector<Batch> d_batches;
-  unsigned int d_numBatched = 0;  // number of rows in d_batches
-  Pending d_pending;
+  std::unique_ptr<const FPHolderBase> d_fpGenerator;
+
+  mutable std::shared_mutex d_mutex;  // protects everything below here
+  Contents d_contents;
+  size_t d_pendingBytes = 0;  // amount of data in the write buffer
+  std::vector<unsigned int> d_searchOrder;
 };
 }  // namespace detail
 
 namespace {
 using Store = detail::ArrowSubstructStore;
+using Contents = detail::ArrowSubstructContents;
 
 // ---------------------------
-// Views of the store for use with the SubstructLibrary search code. They are
-// never made available outside of this file and are only used for searching.
+// Views of the contents of a library for use with the SubstructLibrary search
+// code. They are never made available outside of this file and are only used
+// for searching.
 class ArrowMolHolder : public MolHolderBase {
  public:
-  explicit ArrowMolHolder(std::shared_ptr<Store> store)
-      : d_store(std::move(store)) {}
+  ArrowMolHolder(std::shared_ptr<const Contents> contents,
+                 std::shared_ptr<const Store> store)
+      : d_contents(std::move(contents)), d_store(std::move(store)) {}
   unsigned int addMol(const ROMol &) override {
     throw ValueErrorException(
         "molecules must be added using ArrowSubstructLibrary");
   }
   boost::shared_ptr<ROMol> getMol(unsigned int idx) const override {
-    return boost::shared_ptr<ROMol>(d_store->mol(idx).release());
+    return boost::shared_ptr<ROMol>(
+        d_store->molFromData(std::string(d_contents->molData(idx))).release());
   }
-  unsigned int size() const override { return d_store->size(); }
+  unsigned int size() const override { return d_contents->size; }
 
  private:
-  std::shared_ptr<Store> d_store;
+  std::shared_ptr<const Contents> d_contents;
+  std::shared_ptr<const Store> d_store;
 };
 
 // Base is either PatternHolder or TautomerPatternHolder. Deriving from those
@@ -534,41 +606,25 @@ class ArrowMolHolder : public MolHolderBase {
 template <class Base>
 class ArrowFPHolder : public Base {
  public:
-  explicit ArrowFPHolder(std::shared_ptr<Store> store)
-      : Base(store->options().numBits), d_store(std::move(store)) {}
-  unsigned int size() const override { return d_store->size(); }
+  ArrowFPHolder(std::shared_ptr<const Contents> contents, unsigned int numBits)
+      : Base(numBits), d_contents(std::move(contents)) {}
+  unsigned int size() const override { return d_contents->size; }
   std::function<bool(unsigned int)> makeFilter(
       const ExplicitBitVect &query) const override {
     // convert the query once so that we can directly compare it to the stored
     // data without having to construct bit vectors
-    return [store = d_store.get(),
+    return [contents = d_contents.get(),
             queryText = BitVectToBinaryText(query)](unsigned int idx) {
       return CalcBitmapAllProbeBitsMatch(
           reinterpret_cast<const unsigned char *>(queryText.data()),
-          reinterpret_cast<const unsigned char *>(store->fpData(idx).data()),
+          reinterpret_cast<const unsigned char *>(contents->fpData(idx).data()),
           rdcast<unsigned int>(queryText.size()));
     };
   }
 
  private:
-  std::shared_ptr<Store> d_store;
+  std::shared_ptr<const Contents> d_contents;
 };
-
-SubstructLibrary makeEngine(const std::shared_ptr<Store> &store) {
-  boost::shared_ptr<MolHolderBase> mols(new ArrowMolHolder(store));
-  boost::shared_ptr<FPHolderBase> fps;
-  switch (store->options().fingerprintType) {
-    case Options::FingerprintType::None:
-      break;
-    case Options::FingerprintType::Pattern:
-      fps.reset(new ArrowFPHolder<PatternHolder>(store));
-      break;
-    case Options::FingerprintType::TautomerPattern:
-      fps.reset(new ArrowFPHolder<TautomerPatternHolder>(store));
-      break;
-  }
-  return SubstructLibrary(mols, fps);
-}
 
 size_t findKeyColumn(const Options &options, const std::string &column) {
   const auto &columns = options.keyColumns;
@@ -670,7 +726,7 @@ std::shared_ptr<arrow::Table> tableFromFile(const std::string &filename,
 }  // namespace
 
 ArrowSubstructLibrary::ArrowSubstructLibrary(std::shared_ptr<Store> store)
-    : d_store(std::move(store)), d_engine(makeEngine(d_store)) {}
+    : d_store(std::move(store)) {}
 
 ArrowSubstructLibrary::ArrowSubstructLibrary(const Options &options)
     : ArrowSubstructLibrary(std::make_shared<Store>(options)) {}
@@ -700,11 +756,11 @@ ArrowSubstructLibrary ArrowSubstructLibrary::fromFile(
 }
 
 unsigned int ArrowSubstructLibrary::addMol(const ROMol &mol) {
-  return d_store->addMol(mol, d_engine.getFpHolder().get());
+  return d_store->addMol(mol);
 }
 
 std::shared_ptr<RWMol> ArrowSubstructLibrary::getMol(unsigned int idx) const {
-  return d_store->mol(idx);
+  return d_store->molFromData(d_store->molData(idx));
 }
 
 std::shared_ptr<RWMol> ArrowSubstructLibrary::const_iterator::operator*()
@@ -713,11 +769,12 @@ std::shared_ptr<RWMol> ArrowSubstructLibrary::const_iterator::operator*()
   if (d_idx < 0 || d_idx >= static_cast<difference_type>(dp_store->size())) {
     throw IndexErrorException(static_cast<int>(d_idx));
   }
-  return dp_store->mol(static_cast<unsigned int>(d_idx));
+  return dp_store->molFromData(
+      dp_store->molData(static_cast<unsigned int>(d_idx)));
 }
 
 std::string ArrowSubstructLibrary::getMolData(unsigned int idx) const {
-  return std::string(d_store->molData(idx));
+  return d_store->molData(idx);
 }
 
 std::unique_ptr<ExplicitBitVect> ArrowSubstructLibrary::getFingerprint(
@@ -725,7 +782,7 @@ std::unique_ptr<ExplicitBitVect> ArrowSubstructLibrary::getFingerprint(
   if (!hasFingerprints(getOptions())) {
     throw ValueErrorException("library does not have fingerprints");
   }
-  const std::string text(d_store->fpData(idx));
+  const auto text = d_store->fpData(idx);
   auto res = std::make_unique<ExplicitBitVect>(getOptions().numBits);
   UpdateBitVectFromBinaryText(*res, text);
   return res;
@@ -733,7 +790,8 @@ std::unique_ptr<ExplicitBitVect> ArrowSubstructLibrary::getFingerprint(
 
 std::optional<std::string> ArrowSubstructLibrary::getKey(
     unsigned int idx, const std::string &column) const {
-  return d_store->key(idx, findKeyColumn(getOptions(), column));
+  const auto which = findKeyColumn(getOptions(), column);
+  return d_store->key(idx, which);
 }
 
 std::vector<std::optional<std::string>> ArrowSubstructLibrary::getKeys(
@@ -741,10 +799,45 @@ std::vector<std::optional<std::string>> ArrowSubstructLibrary::getKeys(
   const auto which = findKeyColumn(getOptions(), column);
   std::vector<std::optional<std::string>> res;
   res.reserve(indices.size());
+  const auto contents = d_store->contents();
   for (const auto idx : indices) {
-    res.push_back(d_store->key(idx, which));
+    res.push_back(contents->key(idx, which));
   }
   return res;
+}
+
+SubstructLibrary ArrowSubstructLibrary::getSearcher() const {
+  const auto contents = d_store->contents();
+  const auto &options = getOptions();
+  boost::shared_ptr<MolHolderBase> mols(new ArrowMolHolder(contents, d_store));
+  boost::shared_ptr<FPHolderBase> fps;
+  switch (options.fingerprintType) {
+    case Options::FingerprintType::None:
+      break;
+    case Options::FingerprintType::Pattern:
+      fps.reset(new ArrowFPHolder<PatternHolder>(contents, options.numBits));
+      break;
+    case Options::FingerprintType::TautomerPattern:
+      fps.reset(
+          new ArrowFPHolder<TautomerPatternHolder>(contents, options.numBits));
+      break;
+  }
+  SubstructLibrary res(mols, fps);
+  // the order may have been changed after we got the contents, so it could
+  // refer to molecules which were added since then
+  auto order = d_store->searchOrder();
+  std::erase_if(order, [&contents](auto idx) { return idx >= contents->size; });
+  res.setSearchOrder(order);
+  return res;
+}
+
+void ArrowSubstructLibrary::setSearchOrder(
+    const std::vector<unsigned int> &order) {
+  d_store->setSearchOrder(order);
+}
+
+std::vector<unsigned int> ArrowSubstructLibrary::getSearchOrder() const {
+  return d_store->searchOrder();
 }
 
 unsigned int ArrowSubstructLibrary::size() const { return d_store->size(); }

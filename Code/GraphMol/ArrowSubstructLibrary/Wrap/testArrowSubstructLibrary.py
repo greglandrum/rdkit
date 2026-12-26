@@ -12,6 +12,7 @@ import os
 import pickle
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy
 
@@ -164,6 +165,43 @@ class TestCase(unittest.TestCase):
     self.assertEqual(len(list(it)), len(expected) - 1)
     # exhausted iterators stay that way
     self.assertEqual(list(it), [])
+
+  def testThreadedPopulation(self):
+    for i, m in enumerate(self.mols):
+      m.SetProp('key', str(i))
+    opts = rdASL.ArrowSubstructLibraryOptions()
+    opts.keyColumns = ['key']
+    opts.batchSize = 64
+    lib = rdASL.ArrowSubstructLibrary(opts)
+    ref = self._makeLibrary(keyColumns=['key'])
+    nCopies = 5
+
+    # use the library while it is being populated
+    done = False
+
+    def useLibrary():
+      while not done:
+        sz = len(lib)
+        if sz:
+          lib.GetMatches(self.query, numThreads=2)
+          mol = self.mols[int(lib.GetKey(sz - 1))]
+          self.assertEqual(lib[sz - 1].GetNumAtoms(), mol.GetNumAtoms())
+          self.assertEqual(len(lib.GetKeys(range(sz))), sz)
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+      users = [executor.submit(useLibrary) for _ in range(2)]
+      try:
+        indices = list(executor.map(lib.AddMol, self.mols * nCopies))
+      finally:
+        done = True
+      for user in users:
+        user.result()
+    self.assertEqual(sorted(indices), list(range(nCopies * len(self.mols))))
+    self.assertEqual(lib.GetKeys(indices), ref.GetKeys(range(len(ref))) * nCopies)
+    for i, idx in enumerate(indices):
+      self.assertEqual(lib.GetFingerprint(idx), ref.GetFingerprint(i % len(ref)))
+      self.assertEqual(lib.GetMolData(idx), ref.GetMolData(i % len(ref)))
+    self.assertEqual(lib.CountMatches(self.query), nCopies * ref.CountMatches(self.query))
 
   def testArguments(self):
     lib = self._makeLibrary()

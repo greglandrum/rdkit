@@ -70,6 +70,20 @@ The search functions behave the same way as those of SubstructLibrary.
 >>> library.GetKeys(matches, 'vendor_id')
 [None]
 
+Molecules can be added from multiple threads simultaneously, which makes building
+large libraries much faster. AddMol() returns the index of the new molecule since
+the order in which molecules are added is not deterministic when doing this:
+
+>>> from concurrent.futures import ThreadPoolExecutor
+>>> mols = [Chem.MolFromSmiles('C' * i) for i in range(1, 11)]
+>>> tlibrary = rdArrowSubstructLibrary.ArrowSubstructLibrary()
+>>> with ThreadPoolExecutor(max_workers=4) as executor:
+...   indices = list(executor.map(tlibrary.AddMol, mols))
+>>> sorted(indices) == list(range(10))
+True
+>>> tlibrary[indices[3]].GetNumAtoms()
+4
+
 The library is also a sequence of molecules:
 
 >>> library[0].GetNumAtoms()
@@ -104,6 +118,14 @@ which are added by the RDKit, then options need to be provided too:
 1
 )DOC";
 
+// Calls a function without holding the GIL, this allows other Python threads to
+// run while we are working or waiting for the library's lock
+template <typename Func>
+auto withoutGIL(Func func) {
+  NOGIL h;
+  return func();
+}
+
 std::shared_ptr<arrow::Table> tableFromPython(nb::handle obj) {
   if (!nb::hasattr(obj, "__arrow_c_stream__")) {
     throw nb::type_error(
@@ -130,7 +152,8 @@ std::shared_ptr<arrow::Table> tableFromPython(nb::handle obj) {
 }
 
 nb::capsule tableToPython(const Library &self) {
-  auto reader = std::make_shared<arrow::TableBatchReader>(self.getTable());
+  auto reader = std::make_shared<arrow::TableBatchReader>(
+      withoutGIL([&]() { return self.getTable(); }));
   auto stream = std::make_unique<ArrowArrayStream>();
   if (const auto status =
           arrow::ExportRecordBatchReader(std::move(reader), stream.get());
@@ -150,7 +173,7 @@ nb::capsule tableToPython(const Library &self) {
 
 // RWMol is defined inside of rdchem, so it can't be returned directly
 nb::object getMol(const Library &self, unsigned int idx) {
-  const auto mol = self.getMol(idx);
+  const auto mol = withoutGIL([&]() { return self.getMol(idx); });
   if (!mol) {
     return nb::none();
   }
@@ -434,14 +457,17 @@ void wrapLibrary(nb::module_ &m) {
            "a slice is provided")
       .def("__iter__", &getIterator, nb::keep_alive<0, 1>(),
            "Returns an iterator over the molecules")
-      .def("AddMol", &Library::addMol, "mol"_a,
-           "Adds a molecule to the library, returns its index")
+      .def(
+          "AddMol", &Library::addMol, "mol"_a, nb::call_guard<NOGIL>(),
+          "Adds a molecule to the library, returns its index. This can be called "
+          "from multiple threads simultaneously.")
       .def("GetMol", &getMol, "idx"_a,
            "Returns the molecule at the given index, this is an RWMol")
       .def(
           "GetMolData",
           [](const Library &self, unsigned int idx) -> nb::object {
-            const auto data = self.getMolData(idx);
+            const auto data =
+                withoutGIL([&]() { return self.getMolData(idx); });
             if (self.getOptions().molFormat == Options::MolFormat::Pickle) {
               return stringToBytes(data);
             }
@@ -451,11 +477,14 @@ void wrapLibrary(nb::module_ &m) {
           "Returns the pickle (bytes) or SMILES (str) for the molecule at the "
           "given index")
       .def("GetFingerprint", &Library::getFingerprint, "idx"_a,
+           nb::call_guard<NOGIL>(),
            "Returns the fingerprint at the given index")
       .def("GetKey", &Library::getKey, "idx"_a, "column"_a = "",
+           nb::call_guard<NOGIL>(),
            "Returns the key at the given index, or None if it is null. If "
            "column is not provided the first key column is used")
       .def("GetKeys", &Library::getKeys, "indices"_a, "column"_a = "",
+           nb::call_guard<NOGIL>(),
            "Returns a list with the keys for the given indices. If column is "
            "not provided the first key column is used")
       .def("GetOptions", &Library::getOptions, nb::rv_policy::copy,
@@ -466,9 +495,9 @@ void wrapLibrary(nb::module_ &m) {
              const std::optional<std::vector<unsigned int>> &order) {
             self.setSearchOrder(order.value_or(std::vector<unsigned int>()));
           },
-          "order"_a.none(),
+          "order"_a.none(), nb::call_guard<NOGIL>(),
           "Sets the order in which molecules are searched, None resets it")
-      .def("GetSearchOrder", &Library::getSearchOrder, nb::rv_policy::copy,
+      .def("GetSearchOrder", &Library::getSearchOrder, nb::call_guard<NOGIL>(),
            "Returns the order in which molecules are searched");
 
   addSearchFunctions<ROMol>(cls);

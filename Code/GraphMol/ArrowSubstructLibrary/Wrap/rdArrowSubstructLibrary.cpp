@@ -66,6 +66,20 @@ The search functions behave the same way as those of SubstructLibrary.
 >>> library.GetKeys(matches, 'vendor_id')
 [None]
 
+Molecules can be added from multiple threads simultaneously, which makes building
+large libraries much faster. AddMol() returns the index of the new molecule since
+the order in which molecules are added is not deterministic when doing this:
+
+>>> from concurrent.futures import ThreadPoolExecutor
+>>> mols = [Chem.MolFromSmiles('C' * i) for i in range(1, 11)]
+>>> tlibrary = rdArrowSubstructLibrary.ArrowSubstructLibrary()
+>>> with ThreadPoolExecutor(max_workers=4) as executor:
+...   indices = list(executor.map(tlibrary.AddMol, mols))
+>>> sorted(indices) == list(range(10))
+True
+>>> tlibrary[indices[3]].GetNumAtoms()
+4
+
 The library is also a sequence of molecules:
 
 >>> library[0].GetNumAtoms()
@@ -99,6 +113,14 @@ which are added by the RDKit, then options need to be provided too:
 >>> len(library2)
 1
 )DOC";
+
+// Calls a function without holding the GIL, this allows other Python threads to
+// run while we are working or waiting for the library's lock
+template <typename Func>
+auto withoutGIL(Func func) {
+  NOGIL h;
+  return func();
+}
 
 [[noreturn]] void throwTypeError(const char *msg) {
   PyErr_SetString(PyExc_TypeError, msg);
@@ -146,7 +168,8 @@ void deleteStreamCapsule(PyObject *capsule) {
 }
 
 python::object tableToPython(const Library &self, const python::object &) {
-  auto reader = std::make_shared<arrow::TableBatchReader>(self.getTable());
+  auto reader = std::make_shared<arrow::TableBatchReader>(
+      withoutGIL([&]() { return self.getTable(); }));
   auto stream = std::make_unique<ArrowArrayStream>();
   if (const auto status =
           arrow::ExportRecordBatchReader(std::move(reader), stream.get());
@@ -238,7 +261,7 @@ struct library_pickle_suite : rdkit_pickle_suite {
 // accessors
 // RWMol is defined inside of rdchem, so it can't be returned directly
 python::object getMol(const Library &self, unsigned int idx) {
-  const auto mol = self.getMol(idx);
+  const auto mol = withoutGIL([&]() { return self.getMol(idx); });
   if (!mol) {
     return python::object();
   }
@@ -293,35 +316,43 @@ struct MolIterator {
 };
 MolIterator getIterator(const Library &self) { return {&self}; }
 
+unsigned int addMol(Library &self, const ROMol &mol) {
+  NOGIL h;
+  return self.addMol(mol);
+}
 python::object getMolData(const Library &self, unsigned int idx) {
-  const auto data = self.getMolData(idx);
+  const auto data = withoutGIL([&]() { return self.getMolData(idx); });
   if (self.getOptions().molFormat == Options::MolFormat::Pickle) {
     return stringToBytes(data);
   }
   return python::object(data);
 }
 ExplicitBitVect *getFingerprint(const Library &self, unsigned int idx) {
-  return self.getFingerprint(idx).release();
+  return withoutGIL([&]() { return self.getFingerprint(idx); }).release();
 }
 python::object getKey(const Library &self, unsigned int idx,
                       const std::string &column) {
-  return keyToPython(self.getKey(idx, column));
+  return keyToPython(withoutGIL([&]() { return self.getKey(idx, column); }));
 }
 python::list getKeys(const Library &self, const python::object &indices,
                      const std::string &column) {
+  const auto idxs = vectFromPython<unsigned int>(indices);
   python::list res;
   for (const auto &key :
-       self.getKeys(vectFromPython<unsigned int>(indices), column)) {
+       withoutGIL([&]() { return self.getKeys(idxs, column); })) {
     res.append(keyToPython(key));
   }
   return res;
 }
 void setSearchOrder(Library &self, const python::object &order) {
-  self.setSearchOrder(order.is_none() ? std::vector<unsigned int>()
-                                      : vectFromPython<unsigned int>(order));
+  std::vector<unsigned int> values;
+  if (!order.is_none()) {
+    values = vectFromPython<unsigned int>(order);
+  }
+  withoutGIL([&]() { self.setSearchOrder(values); });
 }
 python::list getSearchOrder(const Library &self) {
-  return vectToList(self.getSearchOrder());
+  return vectToList(withoutGIL([&]() { return self.getSearchOrder(); }));
 }
 
 // ---------------------
@@ -536,9 +567,10 @@ void wrapLibrary() {
       .def("__iter__", &getIterator, python::args("self"),
            "Returns an iterator over the molecules",
            python::with_custodian_and_ward_postcall<0, 1>())
-      .def("AddMol", &Library::addMol,
-           (python::arg("self"), python::arg("mol")),
-           "Adds a molecule to the library, returns its index")
+      .def(
+          "AddMol", &addMol, (python::arg("self"), python::arg("mol")),
+          "Adds a molecule to the library, returns its index. This can be called "
+          "from multiple threads simultaneously.")
       .def("GetMol", &getMol, (python::arg("self"), python::arg("idx")),
            "Returns the molecule at the given index, this is an RWMol")
       .def("GetMolData", &getMolData, (python::arg("self"), python::arg("idx")),

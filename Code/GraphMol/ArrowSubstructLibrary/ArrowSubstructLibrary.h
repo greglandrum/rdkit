@@ -104,8 +104,18 @@ struct RDKIT_ARROWSUBSTRUCTLIBRARY_EXPORT ArrowSubstructLibraryOptions {
   Each molecule is constructed when it is accessed, modifying it does not change
   the library.
 
-  As with SubstructLibrary: it is safe to use the const member functions from
-  multiple threads simultaneously, but not while molecules are being added.
+  Thread safety: molecules can be added from multiple threads simultaneously.
+  The slow parts of adding a molecule (generating the fingerprint and
+  serializing the molecule) are done in parallel. The order in which the
+  molecules end up in the library is not deterministic when doing this; addMol()
+  returns the index which was assigned to each molecule.
+
+  It is also safe to access or search the library while molecules are being
+  added. Searches only consider the molecules which were there when they started
+  and do not prevent new ones from being added.
+
+  Moving, assigning to, or destroying a library while another thread is using it
+  is not safe.
 */
 class RDKIT_ARROWSUBSTRUCTLIBRARY_EXPORT ArrowSubstructLibrary {
  public:
@@ -234,7 +244,7 @@ class RDKIT_ARROWSUBSTRUCTLIBRARY_EXPORT ArrowSubstructLibrary {
   static ArrowSubstructLibrary fromFile(const std::string &filename,
                                         bool memoryMap = true);
 
-  // the search machinery refers to the storage, so these can't be copied
+  // copies would share their contents, so only allow moving
   ArrowSubstructLibrary(const ArrowSubstructLibrary &) = delete;
   ArrowSubstructLibrary &operator=(const ArrowSubstructLibrary &) = delete;
   ArrowSubstructLibrary(ArrowSubstructLibrary &&) noexcept;
@@ -242,6 +252,7 @@ class RDKIT_ARROWSUBSTRUCTLIBRARY_EXPORT ArrowSubstructLibrary {
   ~ArrowSubstructLibrary();
 
   //! Add a molecule to the library, returns the index of the molecule
+  /*! This can be called from multiple threads simultaneously */
   unsigned int addMol(const ROMol &mol);
 
   //! Returns the molecule at the given index
@@ -314,32 +325,30 @@ class RDKIT_ARROWSUBSTRUCTLIBRARY_EXPORT ArrowSubstructLibrary {
   template <class Query, class... Args>
   std::vector<unsigned int> getMatches(const Query &query,
                                        Args &&...args) const {
-    return d_engine.getMatches(query, std::forward<Args>(args)...);
+    return getSearcher().getMatches(query, std::forward<Args>(args)...);
   }
   template <class Query, class... Args>
   unsigned int countMatches(const Query &query, Args &&...args) const {
-    return d_engine.countMatches(query, std::forward<Args>(args)...);
+    return getSearcher().countMatches(query, std::forward<Args>(args)...);
   }
   template <class Query, class... Args>
   bool hasMatch(const Query &query, Args &&...args) const {
-    return d_engine.hasMatch(query, std::forward<Args>(args)...);
+    return getSearcher().hasMatch(query, std::forward<Args>(args)...);
   }
 
-  void setSearchOrder(const std::vector<unsigned int> &order) {
-    d_engine.setSearchOrder(order);
-  }
-  const std::vector<unsigned int> &getSearchOrder() const {
-    return d_engine.getSearchOrder();
-  }
+  void setSearchOrder(const std::vector<unsigned int> &order);
+  std::vector<unsigned int> getSearchOrder() const;
   //! @}
 
  private:
   explicit ArrowSubstructLibrary(
       std::shared_ptr<detail::ArrowSubstructStore> store);
 
+  // returns an object which can be used to search the current contents of the
+  // library. It isn't affected by molecules which are added afterwards.
+  SubstructLibrary getSearcher() const;
+
   std::shared_ptr<detail::ArrowSubstructStore> d_store;
-  // does the searching; the holders it contains are views of d_store
-  SubstructLibrary d_engine;
 };
 
 }  // namespace RDKit

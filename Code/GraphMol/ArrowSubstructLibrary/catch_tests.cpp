@@ -32,7 +32,9 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
 #include <ranges>
+#include <thread>
 
 using namespace RDKit;
 using Options = ArrowSubstructLibraryOptions;
@@ -645,6 +647,117 @@ TEST_CASE("other errors") {
   CHECK_THROWS_AS(ArrowSubstructLibrary::fromFile("/does/not/exist.arrow"),
                   BadFileException);
   CHECK_THROWS_AS(lib.writeFile("/does/not/exist.arrow"), BadFileException);
+}
+
+TEST_CASE("multi-threaded population") {
+  Options options;
+  options.molFormat = GENERATE(MolFormat::Pickle, MolFormat::TrustedSmiles);
+  options.fingerprintType =
+      GENERATE(FingerprintType::Pattern, FingerprintType::TautomerPattern);
+  options.keyColumns = {"key"};
+  options.batchSize = 64;  // make sure that we create a lot of batches
+  ArrowSubstructLibrary lib(options);
+
+  constexpr unsigned int numCopies = 5;
+  const auto numMols = static_cast<unsigned int>(getMols().size());
+  std::vector<std::unique_ptr<ROMol>> mols;
+  for (auto i = 0u; i < numCopies * numMols; ++i) {
+    mols.push_back(std::make_unique<ROMol>(*getMols()[i % numMols]));
+    mols.back()->setProp("key", std::to_string(i));
+  }
+  auto query = "[#6]-[#7]"_smarts;
+  const SubstructMatchParameters params;
+  unsigned int expectedCount = 0;
+  for (const auto &mol : mols) {
+    expectedCount += SubstructMatch(*mol, *query).empty() ? 0 : 1;
+  }
+
+  // Catch2 assertions are not thread safe, so just collect results here
+  constexpr unsigned int numWriters = 4;
+  std::vector<unsigned int> indices(mols.size());
+  std::atomic<unsigned int> nextMol = 0;
+  std::atomic<bool> done = false;
+  std::atomic<unsigned int> numErrors = 0;
+  std::vector<std::thread> writers;
+  for (auto i = 0u; i < numWriters; ++i) {
+    writers.emplace_back([&]() {
+      try {
+        for (auto which = nextMol++; which < mols.size(); which = nextMol++) {
+          indices[which] = lib.addMol(*mols[which]);
+        }
+      } catch (...) {
+        ++numErrors;
+      }
+    });
+  }
+  // use the library while it's being populated
+  std::vector<std::thread> readers;
+  readers.emplace_back([&]() {
+    try {
+      unsigned int lastCount = 0;
+      while (!done) {
+        if (lib.size() == 0) {
+          std::this_thread::yield();
+          continue;
+        }
+        const auto count = lib.countMatches(*query, params, 2);
+        if (count < lastCount || count > expectedCount) {
+          ++numErrors;
+        }
+        lastCount = count;
+      }
+    } catch (...) {
+      ++numErrors;
+    }
+  });
+  readers.emplace_back([&]() {
+    try {
+      while (!done) {
+        if (const auto size = lib.size()) {
+          const auto key = lib.getKey(size - 1);
+          if (!key ||
+              lib.getMol(size - 1)->getNumAtoms() !=
+                  mols[std::stoul(*key)]->getNumAtoms() ||
+              lib.getFingerprint(size - 1)->getNumBits() != options.numBits ||
+              lib.getTable()->num_rows() < size) {
+            ++numErrors;
+          }
+        }
+        std::this_thread::yield();
+      }
+    } catch (...) {
+      ++numErrors;
+    }
+  });
+  for (auto &thread : writers) {
+    thread.join();
+  }
+  done = true;
+  for (auto &thread : readers) {
+    thread.join();
+  }
+  CHECK(numErrors == 0);
+
+  REQUIRE(lib.size() == mols.size());
+  CHECK(lib.getTable()->ValidateFull().ok());
+  auto sorted = indices;
+  std::ranges::sort(sorted);
+  CHECK(std::ranges::adjacent_find(sorted) == sorted.end());
+  CHECK(sorted.back() == mols.size() - 1);
+
+  // the columns need to be consistent with each other
+  ArrowSubstructLibrary reference(options);
+  for (const auto &mol : mols) {
+    reference.addMol(*mol);
+  }
+  bool ok = true;
+  for (auto i = 0u; i < mols.size(); ++i) {
+    ok = ok && lib.getKey(indices[i]) == std::to_string(i) &&
+         lib.getMolData(indices[i]) == reference.getMolData(i) &&
+         *lib.getFingerprint(indices[i]) == *reference.getFingerprint(i);
+  }
+  CHECK(ok);
+  CHECK(lib.countMatches(*query) == expectedCount);
 }
 
 TEST_CASE("search order") {
