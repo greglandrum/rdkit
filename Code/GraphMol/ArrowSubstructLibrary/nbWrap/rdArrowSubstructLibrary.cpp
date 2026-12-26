@@ -70,6 +70,13 @@ The search functions behave the same way as those of SubstructLibrary.
 >>> library.GetKeys(matches, 'vendor_id')
 [None]
 
+The library is also a sequence of molecules:
+
+>>> library[0].GetNumAtoms()
+4
+>>> [Chem.MolToSmiles(mol) for mol in library]
+['CCCO']
+
 Libraries are saved in the Parquet format by default. The Arrow IPC format is also
 supported: those files are larger, but they can be memory mapped instead of being
 decoded and read into memory. The format is detected automatically when reading.
@@ -151,6 +158,52 @@ nb::object getMol(const Library &self, unsigned int idx) {
       .attr("RWMol")(nb::cast(static_cast<const ROMol *>(mol.get()),
                               nb::rv_policy::reference));
 }
+
+// uses the same indexing rules as Python's own sequences
+nb::object getItem(const Library &self, const nb::object &which) {
+  const auto size = static_cast<Py_ssize_t>(self.size());
+  if (PySlice_Check(which.ptr())) {
+    Py_ssize_t start, stop, step;
+    if (PySlice_Unpack(which.ptr(), &start, &stop, &step) < 0) {
+      throw nb::python_error();
+    }
+    const auto count = PySlice_AdjustIndices(size, &start, &stop, step);
+    nb::list res;
+    for (Py_ssize_t i = 0; i < count; ++i) {
+      res.append(getMol(self, static_cast<unsigned int>(start + i * step)));
+    }
+    return res;
+  }
+  if (!PyIndex_Check(which.ptr())) {
+    throw nb::type_error("library indices must be integers or slices");
+  }
+  auto idx = PyNumber_AsSsize_t(which.ptr(), PyExc_IndexError);
+  if (idx == -1 && PyErr_Occurred()) {
+    throw nb::python_error();
+  }
+  if (idx < 0) {
+    idx += size;
+  }
+  if (idx < 0 || idx >= size) {
+    throw nb::index_error("library index out of range");
+  }
+  return getMol(self, static_cast<unsigned int>(idx));
+}
+
+// Like the iterators for Python lists, this will include molecules which are
+// added to the library during the iteration
+struct MolIterator {
+  const Library *library;
+  unsigned int idx = 0;
+
+  nb::object next() {
+    if (idx >= library->size()) {
+      throw nb::stop_iteration();
+    }
+    return getMol(*library, idx++);
+  }
+};
+MolIterator getIterator(const Library &self) { return {&self}; }
 
 std::string bytesToString(const nb::bytes &data) {
   return std::string(static_cast<const char *>(data.data()), data.size());
@@ -302,6 +355,10 @@ void wrapLibrary(nb::module_ &m) {
               "number of rows in each record batch created by AddMol()")
       .def("__setattr__", &safeSetattr);
 
+  nb::class_<MolIterator>(m, "_MolIterator")
+      .def("__iter__", [](nb::handle self) { return self; })
+      .def("__next__", &MolIterator::next);
+
   nb::class_<Library> cls(m, "ArrowSubstructLibrary", libraryDoc);
   cls.def(nb::init<>())
       .def(nb::init<const Options &>(), "options"_a)
@@ -372,6 +429,11 @@ void wrapLibrary(nb::module_ &m) {
              new (&self) Library(bytesToString(data));
            })
       .def("__len__", &Library::size)
+      .def("__getitem__", &getItem, "idx"_a,
+           "Returns the molecule at the given index, or a list of molecules if "
+           "a slice is provided")
+      .def("__iter__", &getIterator, nb::keep_alive<0, 1>(),
+           "Returns an iterator over the molecules")
       .def("AddMol", &Library::addMol, "mol"_a,
            "Adds a molecule to the library, returns its index")
       .def("GetMol", &getMol, "idx"_a,

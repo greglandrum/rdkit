@@ -66,6 +66,13 @@ The search functions behave the same way as those of SubstructLibrary.
 >>> library.GetKeys(matches, 'vendor_id')
 [None]
 
+The library is also a sequence of molecules:
+
+>>> library[0].GetNumAtoms()
+4
+>>> [Chem.MolToSmiles(mol) for mol in library]
+['CCCO']
+
 Libraries are saved in the Parquet format by default. The Arrow IPC format is also
 supported: those files are larger, but they can be memory mapped instead of being
 decoded and read into memory. The format is detected automatically when reading.
@@ -238,6 +245,54 @@ python::object getMol(const Library &self, unsigned int idx) {
   return python::import("rdkit.Chem.rdchem")
       .attr("RWMol")(python::ptr(static_cast<const ROMol *>(mol.get())));
 }
+// uses the same indexing rules as Python's own sequences
+python::object getItem(const Library &self, const python::object &which) {
+  const auto size = static_cast<Py_ssize_t>(self.size());
+  if (PySlice_Check(which.ptr())) {
+    Py_ssize_t start, stop, step;
+    if (PySlice_Unpack(which.ptr(), &start, &stop, &step) < 0) {
+      python::throw_error_already_set();
+    }
+    const auto count = PySlice_AdjustIndices(size, &start, &stop, step);
+    python::list res;
+    for (Py_ssize_t i = 0; i < count; ++i) {
+      res.append(getMol(self, static_cast<unsigned int>(start + i * step)));
+    }
+    return res;
+  }
+  if (!PyIndex_Check(which.ptr())) {
+    throwTypeError("library indices must be integers or slices");
+  }
+  auto idx = PyNumber_AsSsize_t(which.ptr(), PyExc_IndexError);
+  if (idx == -1 && PyErr_Occurred()) {
+    python::throw_error_already_set();
+  }
+  if (idx < 0) {
+    idx += size;
+  }
+  if (idx < 0 || idx >= size) {
+    PyErr_SetString(PyExc_IndexError, "library index out of range");
+    python::throw_error_already_set();
+  }
+  return getMol(self, static_cast<unsigned int>(idx));
+}
+
+// Like the iterators for Python lists, this will include molecules which are
+// added to the library during the iteration
+struct MolIterator {
+  const Library *library;
+  unsigned int idx = 0;
+
+  python::object next() {
+    if (idx >= library->size()) {
+      PyErr_SetNone(PyExc_StopIteration);
+      python::throw_error_already_set();
+    }
+    return getMol(*library, idx++);
+  }
+};
+MolIterator getIterator(const Library &self) { return {&self}; }
+
 python::object getMolData(const Library &self, unsigned int idx) {
   const auto data = self.getMolData(idx);
   if (self.getOptions().molFormat == Options::MolFormat::Pickle) {
@@ -424,6 +479,10 @@ void wrapLibrary() {
                      "number of rows in each record batch created by AddMol()")
       .def("__setattr__", &safeSetattr);
 
+  python::class_<MolIterator>("_MolIterator", python::no_init)
+      .def("__iter__", python::objects::identity_function())
+      .def("__next__", &MolIterator::next, python::args("self"));
+
   python::class_<Library, boost::noncopyable> cls(
       "ArrowSubstructLibrary", libraryDoc,
       python::init<>(python::args("self")));
@@ -471,6 +530,12 @@ void wrapLibrary() {
            "requested_schema is ignored.")
       .def_pickle(library_pickle_suite())
       .def("__len__", &Library::size, python::args("self"))
+      .def("__getitem__", &getItem, (python::arg("self"), python::arg("idx")),
+           "Returns the molecule at the given index, or a list of molecules if "
+           "a slice is provided")
+      .def("__iter__", &getIterator, python::args("self"),
+           "Returns an iterator over the molecules",
+           python::with_custodian_and_ward_postcall<0, 1>())
       .def("AddMol", &Library::addMol,
            (python::arg("self"), python::arg("mol")),
            "Adds a molecule to the library, returns its index")

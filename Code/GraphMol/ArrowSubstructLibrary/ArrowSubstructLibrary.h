@@ -16,6 +16,9 @@
 
 #include <arrow/type_fwd.h>
 
+#include <compare>
+#include <cstddef>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -91,6 +94,16 @@ struct RDKIT_ARROWSUBSTRUCTLIBRARY_EXPORT ArrowSubstructLibraryOptions {
     auto lib2 = ArrowSubstructLibrary::fromFile("library.parquet");
   \endcode
 
+  The library is a random-access range of molecules, so it can be used in
+  range-based for loops and with the range algorithms and views:
+  \code
+    for (const auto &mol : lib) { ... }
+    auto nBig = std::ranges::count_if(
+        lib, [](const auto &mol) { return mol->getNumAtoms() > 50; });
+  \endcode
+  Each molecule is constructed when it is accessed, modifying it does not change
+  the library.
+
   As with SubstructLibrary: it is safe to use the const member functions from
   multiple threads simultaneously, but not while molecules are being added.
 */
@@ -102,6 +115,80 @@ class RDKIT_ARROWSUBSTRUCTLIBRARY_EXPORT ArrowSubstructLibrary {
     ArrowIPC  //!< Arrow IPC: the file format (a.k.a. Feather V2) for files and
               //!< the streaming format for strings
   };
+
+  //! Random-access iterator over the molecules in the library
+  /*!
+    Dereferencing constructs a new molecule, so it returns a value instead of a
+    reference. This means that, as far as the pre-C++20 algorithms are
+    concerned, this is only an input iterator.
+
+    Iterators remain valid when molecules are added to the library or if the
+    library is moved.
+  */
+  class RDKIT_ARROWSUBSTRUCTLIBRARY_EXPORT const_iterator {
+   public:
+    using iterator_concept = std::random_access_iterator_tag;
+    using iterator_category = std::input_iterator_tag;
+    using value_type = std::shared_ptr<RWMol>;
+    using difference_type = std::ptrdiff_t;
+    using reference = value_type;
+    using pointer = void;
+
+    const_iterator() = default;
+
+    value_type operator*() const;
+    value_type operator[](difference_type n) const { return *(*this + n); }
+
+    const_iterator &operator++() { return *this += 1; }
+    const_iterator operator++(int) {
+      auto res = *this;
+      ++*this;
+      return res;
+    }
+    const_iterator &operator--() { return *this -= 1; }
+    const_iterator operator--(int) {
+      auto res = *this;
+      --*this;
+      return res;
+    }
+    const_iterator &operator+=(difference_type n) {
+      d_idx += n;
+      return *this;
+    }
+    const_iterator &operator-=(difference_type n) { return *this += -n; }
+    friend const_iterator operator+(const_iterator it, difference_type n) {
+      return it += n;
+    }
+    friend const_iterator operator+(difference_type n, const_iterator it) {
+      return it += n;
+    }
+    friend const_iterator operator-(const_iterator it, difference_type n) {
+      return it -= n;
+    }
+    friend difference_type operator-(const const_iterator &lhs,
+                                     const const_iterator &rhs) {
+      return lhs.d_idx - rhs.d_idx;
+    }
+    // comparisons are only meaningful for iterators from the same library
+    friend bool operator==(const const_iterator &lhs,
+                           const const_iterator &rhs) {
+      return lhs.d_idx == rhs.d_idx;
+    }
+    friend auto operator<=>(const const_iterator &lhs,
+                            const const_iterator &rhs) {
+      return lhs.d_idx <=> rhs.d_idx;
+    }
+
+   private:
+    friend class ArrowSubstructLibrary;
+    const_iterator(const detail::ArrowSubstructStore *store,
+                   difference_type idx)
+        : dp_store(store), d_idx(idx) {}
+
+    const detail::ArrowSubstructStore *dp_store = nullptr;
+    difference_type d_idx = 0;
+  };
+  using iterator = const_iterator;
 
   //! Construct an empty library
   explicit ArrowSubstructLibrary(
@@ -159,6 +246,16 @@ class RDKIT_ARROWSUBSTRUCTLIBRARY_EXPORT ArrowSubstructLibrary {
 
   //! Returns the molecule at the given index
   std::shared_ptr<RWMol> getMol(unsigned int idx) const;
+
+  //! Returns the molecule at the given index, equivalent to getMol()
+  std::shared_ptr<RWMol> operator[](unsigned int idx) const {
+    return getMol(idx);
+  }
+
+  const_iterator begin() const { return {d_store.get(), 0}; }
+  const_iterator end() const {
+    return {d_store.get(), static_cast<std::ptrdiff_t>(size())};
+  }
 
   //! Returns the raw data (pickle or SMILES) for the molecule at an index
   std::string getMolData(unsigned int idx) const;

@@ -29,8 +29,10 @@
 #include <parquet/file_reader.h>
 #include <parquet/metadata.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <ranges>
 
 using namespace RDKit;
 using Options = ArrowSubstructLibraryOptions;
@@ -426,6 +428,105 @@ TEST_CASE("molecules can be modified") {
   CHECK(MolToSmiles(*res) == "CC");
   // that doesn't change the library
   CHECK(MolToSmiles(*lib.getMol(0)) == "CCO");
+}
+
+static_assert(std::random_access_iterator<ArrowSubstructLibrary::iterator>);
+static_assert(std::ranges::random_access_range<ArrowSubstructLibrary>);
+static_assert(std::ranges::random_access_range<const ArrowSubstructLibrary>);
+static_assert(std::ranges::sized_range<ArrowSubstructLibrary>);
+static_assert(std::ranges::common_range<ArrowSubstructLibrary>);
+static_assert(std::ranges::viewable_range<ArrowSubstructLibrary>);
+
+TEST_CASE("indexing and iteration") {
+  Options options;
+  options.molFormat = GENERATE(MolFormat::Pickle, MolFormat::TrustedSmiles);
+  options.batchSize = 2;  // the last molecule is in the write buffer
+  ArrowSubstructLibrary lib(options);
+  const std::vector<std::string> smiles = {"C", "CC", "CCC", "CCCC", "CCCCC"};
+  for (const auto &smi : smiles) {
+    std::unique_ptr<RWMol> mol(SmilesToMol(smi));
+    lib.addMol(*mol);
+  }
+  auto toSmiles = [](const auto &mol) { return MolToSmiles(*mol); };
+  auto numAtoms = [](const auto &mol) { return mol->getNumAtoms(); };
+
+  SECTION("operator[]") {
+    std::shared_ptr<RWMol> mol = lib[4];
+    CHECK(toSmiles(mol) == "CCCCC");
+    CHECK_THROWS_AS(lib[5], IndexErrorException);
+  }
+  SECTION("range-based for") {
+    std::vector<std::string> found;
+    for (const auto &mol : lib) {
+      found.push_back(toSmiles(mol));
+    }
+    CHECK(found == smiles);
+    for (const auto &mol : ArrowSubstructLibrary()) {
+      FAIL("empty library should not have molecules: " << toSmiles(mol));
+    }
+  }
+  SECTION("algorithms") {
+    CHECK(std::ranges::count_if(lib, [](const auto &mol) {
+            return mol->getNumAtoms() > 2;
+          }) == 3);
+    CHECK(std::ranges::distance(lib) == 5);
+    const auto pos = std::ranges::find(lib, 3u, numAtoms);
+    REQUIRE(pos != lib.end());
+    CHECK(pos - lib.begin() == 2);
+    CHECK(std::ranges::find(lib, 30u, numAtoms) == lib.end());
+    // needs random access in order to be efficient
+    CHECK(std::ranges::lower_bound(lib, 4u, {}, numAtoms) - lib.begin() == 3);
+    std::vector<std::string> found;
+    std::ranges::transform(lib, std::back_inserter(found), toSmiles);
+    CHECK(found == smiles);
+    // pre-C++20
+    CHECK(std::count_if(lib.begin(), lib.end(), [](const auto &mol) {
+            return mol->getNumAtoms() > 2;
+          }) == 3);
+    const std::vector<std::shared_ptr<RWMol>> mols(lib.begin(), lib.end());
+    CHECK(mols.size() == 5);
+  }
+  SECTION("views") {
+    std::vector<std::string> found;
+    for (const auto &smi : lib | std::views::reverse | std::views::drop(1) |
+                               std::views::take(2) |
+                               std::views::transform(toSmiles)) {
+      found.push_back(smi);
+    }
+    CHECK(found == std::vector<std::string>{"CCCC", "CCC"});
+    // temporary libraries
+    found.clear();
+    for (const auto &smi : ArrowSubstructLibrary(lib.getTable()) |
+                               std::views::transform(toSmiles)) {
+      found.push_back(smi);
+    }
+    CHECK(found == smiles);
+  }
+  SECTION("iterator operations") {
+    auto it = lib.begin();
+    CHECK(toSmiles(it[2]) == "CCC");
+    CHECK(toSmiles(*(it + 1)) == "CC");
+    CHECK(toSmiles(*(1 + it)) == "CC");
+    CHECK(toSmiles(*it++) == "C");
+    CHECK(toSmiles(*it) == "CC");
+    CHECK(toSmiles(*++it) == "CCC");
+    CHECK(toSmiles(*it--) == "CCC");
+    CHECK(toSmiles(*--it) == "C");
+    CHECK(it == lib.begin());
+    CHECK(it < lib.end());
+    it += 5;
+    CHECK(it == lib.end());
+    CHECK(toSmiles(*(it - 1)) == "CCCCC");
+    CHECK_THROWS_AS(*it, IndexErrorException);
+    CHECK_THROWS_AS(*(lib.begin() - 1), IndexErrorException);
+
+    // iterators survive the library being modified or moved
+    lib.addMol(*lib[0]);
+    CHECK(toSmiles(*it) == "C");
+    const auto other = std::move(lib);
+    CHECK(toSmiles(*it) == "C");
+    CHECK(++it == other.end());
+  }
 }
 
 TEST_CASE("tables are snapshots") {

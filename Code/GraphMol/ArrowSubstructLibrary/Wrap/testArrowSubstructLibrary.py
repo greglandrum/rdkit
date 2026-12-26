@@ -6,11 +6,14 @@
 #  which is included in the file license.txt, found at the root
 #  of the RDKit source tree.
 #
+import collections.abc
 import doctest
 import os
 import pickle
 import tempfile
 import unittest
+
+import numpy
 
 from rdkit import Chem, DataStructs, RDConfig
 from rdkit.Chem import rdArrowSubstructLibrary as rdASL
@@ -127,6 +130,40 @@ class TestCase(unittest.TestCase):
     self.assertEqual(lib.GetSearchOrder(), [])
     with self.assertRaises(AttributeError):
       rdASL.ArrowSubstructLibraryOptions().keyColumn = ['id']
+
+  def testSequence(self):
+    for fmt in (rdASL.MolFormat.Pickle, rdASL.MolFormat.TrustedSmiles):
+      lib = self._makeLibrary(molFormat=fmt, batchSize=64)
+      expected = [Chem.MolToSmiles(m) for m in self.mols]
+      self.assertIsInstance(lib, collections.abc.Iterable)
+      self.assertIsInstance(iter(lib), collections.abc.Iterator)
+      self.assertEqual([Chem.MolToSmiles(m) for m in lib], expected)
+      # iterators are independent
+      self.assertEqual(sum(1 for _ in zip(lib, lib)), len(lib))
+      self.assertEqual([Chem.MolToSmiles(m) for m in reversed(lib)], expected[::-1])
+      for i in (0, 70, len(lib) - 1, -1, -len(lib)):
+        self.assertIsInstance(lib[i], Chem.RWMol)
+        self.assertEqual(Chem.MolToSmiles(lib[i]), expected[i])
+      self.assertEqual(Chem.MolToSmiles(lib[numpy.int64(3)]), expected[3])
+      for slc in (slice(3), slice(60, 70), slice(-3, None), slice(None, None, -50), slice(5, 2),
+                  slice(190, 1000)):
+        self.assertEqual([Chem.MolToSmiles(m) for m in lib[slc]], expected[slc])
+      for bad in (len(lib), -len(lib) - 1, 2**80):
+        with self.assertRaises(IndexError):
+          lib[bad]
+      for bad in ('1', 1.0, None):
+        with self.assertRaises(TypeError):
+          lib[bad]
+      with self.assertRaises(ValueError):
+        lib[::0]
+    self.assertEqual(list(rdASL.ArrowSubstructLibrary()), [])
+
+    # an iterator needs to keep the library alive
+    it = iter(self._makeLibrary())
+    self.assertEqual(Chem.MolToSmiles(next(it)), expected[0])
+    self.assertEqual(len(list(it)), len(expected) - 1)
+    # exhausted iterators stay that way
+    self.assertEqual(list(it), [])
 
   def testArguments(self):
     lib = self._makeLibrary()

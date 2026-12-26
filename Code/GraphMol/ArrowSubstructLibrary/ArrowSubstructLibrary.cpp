@@ -707,6 +707,15 @@ std::shared_ptr<RWMol> ArrowSubstructLibrary::getMol(unsigned int idx) const {
   return d_store->mol(idx);
 }
 
+std::shared_ptr<RWMol> ArrowSubstructLibrary::const_iterator::operator*()
+    const {
+  PRECONDITION(dp_store, "iterator does not belong to a library");
+  if (d_idx < 0 || d_idx >= static_cast<difference_type>(dp_store->size())) {
+    throw IndexErrorException(static_cast<int>(d_idx));
+  }
+  return dp_store->mol(static_cast<unsigned int>(d_idx));
+}
+
 std::string ArrowSubstructLibrary::getMolData(unsigned int idx) const {
   return std::string(d_store->molData(idx));
 }
